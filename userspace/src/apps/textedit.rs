@@ -357,9 +357,9 @@ impl Widget for TextEditApp {
 
     fn handle_scroll(&mut self, mx: i32, my: i32, dy: i32) -> bool {
         if !self.bounds.contains(mx, my) { return false; }
-        if dy > 0 {
+        if dy < 0 {
             self.scroll_y = self.scroll_y.saturating_add(3).min(self.lines.len().saturating_sub(1));
-        } else {
+        } else if dy > 0 {
             self.scroll_y = self.scroll_y.saturating_sub(3);
         }
         true

@@ -3,6 +3,26 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
+    let commit = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let date = Command::new("date")
+        .args(["+%Y-%m-%d %H:%M"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "2026-11-25".to_string());
+    println!("cargo:rustc-env=EOS_GIT_COMMIT={}", commit);
+    println!("cargo:rustc-env=EOS_BUILD_DATE={}", date);
+    println!("cargo:rustc-env=EOS_VERSION=0.2.0");
+
     println!("cargo:rerun-if-changed=src/ffi_ffmpeg.c");
     println!("cargo:rerun-if-changed=vendor/ffmpeg/lib/libavcodec.a");
     println!("cargo:rerun-if-changed=src/ffi_python.c");
@@ -99,6 +119,6 @@ fn main() {
         println!("cargo:rustc-link-lib=static=ffi_python");
         println!("cargo:rustc-link-lib=static=python3.12");
     } else {
-        println!("cargo:warning=CPython static lib not found in userspace/vendor/python/lib — run ./build_cpython_musl.sh to enable Python 3.12");
+        println!("cargo:warning=CPython static lib not found in userspace/vendor/python/lib — run ./tools/vendor/build_cpython_musl.sh to enable Python 3.12");
     }
 }

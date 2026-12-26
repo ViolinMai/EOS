@@ -123,6 +123,11 @@ pub struct WindowFrame {
     pub hover_btn: Option<usize>, // 0=Close, 1=Maximize, 2=Minimize
     pub min_w: i32,
     pub min_h: i32,
+    pub anim_from: Option<Rect>,
+    pub anim_to: Rect,
+    pub anim_start_ms: u64,
+    pub anim_dur_ms: u16,
+    pub anim_minimize_on_done: bool,
 }
 
 impl WindowFrame {
@@ -156,6 +161,11 @@ impl WindowFrame {
             hover_btn: None,
             min_w: theme.pt(300.0),
             min_h: theme.pt(180.0),
+            anim_from: None,
+            anim_to: Rect::new(x, y, w, h),
+            anim_start_ms: 0,
+            anim_dur_ms: crate::framework::animator::DEFAULT_SLIDE_MS,
+            anim_minimize_on_done: false,
         };
         frame.relayout_content();
         frame
@@ -203,17 +213,97 @@ impl WindowFrame {
         }
     }
 
+    fn now_ms() -> u64 {
+        crate::framework::perf_log::SmartLogger::cycles_to_us(
+            crate::framework::perf_log::SmartLogger::read_tsc(),
+        ) / 1000
+    }
+
+    pub fn start_bounds_anim(&mut self, from: Rect, to: Rect, minimize_on_done: bool) {
+        if !crate::framework::features::get_features().smooth_animations {
+            if minimize_on_done {
+                self.is_minimized = true;
+            } else {
+                self.layout(to.x, to.y, to.w, to.h);
+            }
+            return;
+        }
+        self.anim_from = Some(from);
+        self.anim_to = to;
+        self.anim_start_ms = Self::now_ms();
+        self.anim_dur_ms = crate::framework::animator::DEFAULT_SLIDE_MS;
+        self.anim_minimize_on_done = minimize_on_done;
+    }
+
+    pub fn minimize_animated(&mut self, screen_h: i32) {
+        if self.is_minimized { return; }
+        self.prev_bounds = self.bounds;
+        let target = Rect::new(
+            self.bounds.x + self.bounds.w / 4,
+            screen_h - 32,
+            (self.bounds.w / 3).max(160),
+            36,
+        );
+        self.start_bounds_anim(self.bounds, target, true);
+    }
+
+    pub fn restore_from_minimize(&mut self, screen_h: i32) {
+        self.is_minimized = false;
+        let dest = self.prev_bounds;
+        let from = Rect::new(
+            dest.x + dest.w / 4,
+            screen_h - 32,
+            (dest.w / 3).max(160),
+            36,
+        );
+        self.bounds = from;
+        self.start_bounds_anim(from, dest, false);
+    }
+
+    pub fn tick_anim(&mut self, now_ms: u64) -> Option<Rect> {
+        let from = self.anim_from?;
+        let old = self.bounds;
+        let elapsed = now_ms.saturating_sub(self.anim_start_ms);
+        let dur = self.anim_dur_ms.max(1) as u64;
+        if elapsed >= dur {
+            self.anim_from = None;
+            if self.anim_minimize_on_done {
+                self.anim_minimize_on_done = false;
+                self.is_minimized = true;
+                self.bounds = self.prev_bounds;
+                return Some(old.union(&self.anim_to));
+            } else {
+                let to = self.anim_to;
+                self.layout(to.x, to.y, to.w, to.h);
+                return Some(old.union(&self.bounds));
+            }
+        }
+        let p = (elapsed as f32 / dur as f32).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - p).powi(3); // OutCubic (same smooth feel as taskbar slide)
+        let nx = from.x + ((self.anim_to.x - from.x) as f32 * ease).round() as i32;
+        let ny = from.y + ((self.anim_to.y - from.y) as f32 * ease).round() as i32;
+        let nw = (from.w + ((self.anim_to.w - from.w) as f32 * ease).round() as i32).max(120);
+        let nh = (from.h + ((self.anim_to.h - from.h) as f32 * ease).round() as i32).max(32);
+        self.bounds = Rect::new(nx, ny, nw, nh);
+        if !self.anim_minimize_on_done {
+            self.relayout_content();
+        }
+        Some(old.union(&self.bounds))
+    }
+
     pub fn toggle_maximize(&mut self, work_area: &Rect) {
         self.is_fullscreen = false;
+        let cur = self.bounds;
         if self.is_maximized {
-            self.layout(self.prev_bounds.x, self.prev_bounds.y, self.prev_bounds.w, self.prev_bounds.h);
+            let target = self.prev_bounds;
             self.is_maximized = false;
             self.tile_state = WindowTileState::None;
+            self.start_bounds_anim(cur, target, false);
         } else {
-            self.prev_bounds = self.bounds;
-            self.layout(work_area.x, work_area.y, work_area.w, work_area.h);
+            self.prev_bounds = cur;
             self.is_maximized = true;
             self.tile_state = WindowTileState::None;
+            self.start_bounds_anim(cur, *work_area, false);
         }
     }
 
@@ -390,13 +480,17 @@ impl Widget for WindowFrame {
                 } else if mx >= max_x && mx < close_x {
                     self.hover_btn = Some(1);
                     if pressed {
-                        let work = Rect::new(0, 0, 2560, 1440 - theme.pt(40.0));
+                        let gi = crate::sdk::gpu::query_info();
+                        let work = Rect::new(0, 0, gi.width as i32, (gi.height as i32) - theme.pt(40.0));
                         self.toggle_maximize(&work);
                     }
                     return true;
                 } else if mx >= min_x && mx < max_x {
                     self.hover_btn = Some(2);
-                    if pressed { self.is_minimized = true; }
+                    if pressed {
+                        let gi = crate::sdk::gpu::query_info();
+                        self.minimize_animated(gi.height as i32);
+                    }
                     return true;
                 }
             }
@@ -424,13 +518,17 @@ impl Widget for WindowFrame {
                 } else if mx >= max_x && mx < close_x {
                     self.hover_btn = Some(1);
                     if pressed {
-                        let work = Rect::new(0, 0, 2560, 1440 - theme.pt(40.0));
+                        let gi = crate::sdk::gpu::query_info();
+                        let work = Rect::new(0, 0, gi.width as i32, (gi.height as i32) - theme.pt(40.0));
                         self.toggle_maximize(&work);
                     }
                     return true;
                 } else if mx >= min_x && mx < max_x {
                     self.hover_btn = Some(2);
-                    if pressed { self.is_minimized = true; }
+                    if pressed {
+                        let gi = crate::sdk::gpu::query_info();
+                        self.minimize_animated(gi.height as i32);
+                    }
                     return true;
                 }
             }

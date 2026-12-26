@@ -1,6 +1,9 @@
 use crate::framework::widget::Rect;
 use crate::framework::damage::DamageRegion;
 
+pub const DEFAULT_SLIDE_MS: u16 = 180;
+pub const DEFAULT_SLIDE_EASE: Easing = Easing::OutCubic;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Easing {
     Linear,
@@ -84,6 +87,16 @@ impl Animator {
 
     pub fn animate(&mut self, key: u32, to: f32, dur_ms: u16, ease: Easing, dirty: Rect, now_ms: u64) {
         self.animate_from(key, to, to, dur_ms, ease, dirty, now_ms);
+    }
+
+    /// Unified smooth slide-in animation (OutCubic, 180ms)
+    pub fn slide_in(&mut self, key: u32, hidden_offset: f32, dirty: Rect, now_ms: u64) {
+        self.animate_from(key, hidden_offset, 0.0, DEFAULT_SLIDE_MS, DEFAULT_SLIDE_EASE, dirty, now_ms);
+    }
+
+    /// Unified smooth slide-out animation (OutCubic, 180ms)
+    pub fn slide_out(&mut self, key: u32, hidden_offset: f32, dirty: Rect, now_ms: u64) {
+        self.animate_from(key, 0.0, hidden_offset, DEFAULT_SLIDE_MS, DEFAULT_SLIDE_EASE, dirty, now_ms);
     }
 
     pub fn tick(&mut self, now_ms: u64, damage: &mut DamageRegion) -> bool {

@@ -431,9 +431,9 @@ impl FileDialog {
         let total_h = (self.entries.len() as i32) * row_h + theme.pt(8.0);
         let max_scroll = (total_h - body_h).max(0);
         let step = row_h * 2;
-        if dy > 0 {
+        if dy < 0 {
             self.scroll_y = (self.scroll_y + step).min(max_scroll);
-        } else if dy < 0 {
+        } else if dy > 0 {
             self.scroll_y = (self.scroll_y - step).max(0);
         }
         true

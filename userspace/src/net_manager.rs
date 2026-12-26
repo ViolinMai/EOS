@@ -147,13 +147,28 @@ fn build_tcp_packet(src_ip: [u8; 4], dst_ip: [u8; 4], src_port: u16, dst_port: u
     pkt
 }
 
+#[inline]
+fn transmit_eth(frame: &[u8]) {
+    if crate::wifi::is_wifi_active() {
+        crate::wifi::send_eth_over_wifi(frame);
+    } else {
+        sys_net_tx(frame);
+    }
+}
+
 impl NetworkManager {
     pub fn poll(&mut self) {
         let mut buf = vec![0u8; 2048];
         loop {
             let len = sys_net_rx(&mut buf);
             if len == 0 { break; }
-            self.handle_frame(&buf[..len]);
+            if crate::wifi::is_wifi_active() {
+                if let Some(eth) = crate::wifi::process_rx_frame(&buf[..len]) {
+                    self.handle_frame(&eth);
+                }
+            } else {
+                self.handle_frame(&buf[..len]);
+            }
         }
     }
 
@@ -203,7 +218,7 @@ impl NetworkManager {
         frame.extend_from_slice(&self.ip);
         frame.extend_from_slice(&[0x00; 6]);
         frame.extend_from_slice(&target_ip);
-        sys_net_tx(&frame);
+        transmit_eth(&frame);
     }
 
     fn send_arp_reply(&self, target_mac: [u8; 6], target_ip: [u8; 4]) {
@@ -216,7 +231,7 @@ impl NetworkManager {
         frame.extend_from_slice(&self.ip);
         frame.extend_from_slice(&target_mac);
         frame.extend_from_slice(&target_ip);
-        sys_net_tx(&frame);
+        transmit_eth(&frame);
     }
 
     fn handle_ipv4(&mut self, payload: &[u8]) {
@@ -291,7 +306,7 @@ impl NetworkManager {
         frame.extend_from_slice(&[0x08, 0x00]);
         frame.extend_from_slice(&ip_hdr);
         frame.extend_from_slice(data);
-        sys_net_tx(&frame);
+        transmit_eth(&frame);
     }
 
     pub fn send_dhcp_discover(&mut self) {
@@ -465,14 +480,18 @@ impl NetworkManager {
                 TcpState::Established => {
                     let payload = if tcp.len() > data_offset { &tcp[data_offset..] } else { &[] };
                     if !payload.is_empty() {
-                        sock.rx_buffer.extend_from_slice(payload);
-                        sock.ack = seq.wrapping_add(payload.len() as u32);
+                        if seq == sock.ack {
+                            sock.rx_buffer.extend_from_slice(payload);
+                            sock.ack = seq.wrapping_add(payload.len() as u32);
+                        }
                         let empty = [];
                         let p = build_tcp_packet(my_ip, sock.remote_ip, sock.local_port, sock.remote_port, sock.seq, sock.ack, 0x10, &empty);
                         packets_to_send.push(p);
                     }
                     if fin {
-                        sock.ack = seq.wrapping_add(1);
+                        if seq.wrapping_add(payload.len() as u32) == sock.ack {
+                            sock.ack = sock.ack.wrapping_add(1);
+                        }
                         sock.state = TcpState::CloseWait;
                         let empty = [];
                         let p = build_tcp_packet(my_ip, sock.remote_ip, sock.local_port, sock.remote_port, sock.seq, sock.ack, 0x11, &empty);
@@ -564,7 +583,7 @@ impl NetworkManager {
         frame.extend_from_slice(&ip_hdr);
         frame.extend_from_slice(data);
 
-        sys_net_tx(&frame);
+        transmit_eth(&frame);
     }
 
     pub fn send_udp(&mut self, dest_ip: [u8; 4], src_port: u16, dst_port: u16, data: &[u8]) {
@@ -778,59 +797,204 @@ pub fn list_net_mounts() -> Vec<NetShareMount> {
     NET_MOUNTS.lock().map(|m| m.clone()).unwrap_or_default()
 }
 
-pub fn fetch_net_share_file(share_name: &str, rel_path: &str) -> Result<String, String> {
-    let mount = list_net_mounts()
-        .into_iter()
-        .find(|m| m.name.eq_ignore_ascii_case(share_name))
-        .ok_or_else(|| format!("mount '/net/{}' not found", share_name))?;
+pub fn resolve_dns_sync(host: &str) -> Result<[u8; 4], String> {
+    if let Some(ip) = parse_ipv4(host) {
+        return Ok(ip);
+    }
+    let qid = (crate::framework::perf_log::SmartLogger::read_tsc() as u16) | 1;
+    {
+        let mut lock = NET.lock().unwrap();
+        if let Some(net) = lock.as_mut() {
+            net.dns_replies.remove(&qid);
+            net.resolve_dns(host, qid);
+        } else {
+            return Err("network uninitialized".into());
+        }
+    }
+    for _ in 0..80 {
+        poll_network();
+        {
+            let mut lock = NET.lock().unwrap();
+            if let Some(net) = lock.as_mut() {
+                if let Some(ans) = net.dns_replies.remove(&qid) {
+                    return ans.ok_or_else(|| format!("DNS lookup failed for '{}'", host));
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    Err(format!("DNS timeout resolving '{}'", host))
+}
 
-    let lp = tcp_connect(mount.ip, mount.port);
+pub fn http_get_range(ip: [u8; 4], port: u16, host: &str, path: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+    let lp = tcp_connect(ip, port);
     if lp == 0 {
         return Err("network unavailable".into());
     }
     let mut connected = false;
-    for _ in 0..30 {
+    for _ in 0..80 {
         poll_network();
         if let Ok(lock) = NET.lock() {
             if let Some(net) = lock.as_ref() {
                 if let Some(s) = net.tcp_sockets.get(&lp) {
                     if s.state == TcpState::Established { connected = true; break; }
+                    if s.state == TcpState::Closed { break; }
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
     if !connected {
-        return Err(format!("could not connect to {}.{}.{}.{}:{}", mount.ip[0], mount.ip[1], mount.ip[2], mount.ip[3], mount.port));
+        let st = {
+            let lock = NET.lock().unwrap();
+            lock.as_ref()
+                .and_then(|n| n.tcp_sockets.get(&lp))
+                .map(|s| format!("{:?}", s.state))
+                .unwrap_or_else(|| "Missing".into())
+        };
+        return Err(format!("connection failed to {}.{}.{}.{}:{} (tcp_state={}, local_port={})", ip[0], ip[1], ip[2], ip[3], port, st, lp));
     }
 
-    let clean_rel = rel_path.trim_start_matches('/');
+    let clean_path = if path.starts_with('/') { path.to_string() } else { format!("/{}", path) };
+    let range_hdr = match range {
+        Some((s, e)) => format!("Range: bytes={}-{}\r\n", s, e),
+        None => String::new(),
+    };
     let req = format!(
-        "GET /{} HTTP/1.1\r\nHost: {}.{}.{}.{}\r\nConnection: close\r\n\r\n",
-        clean_rel, mount.ip[0], mount.ip[1], mount.ip[2], mount.ip[3]
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: EOS/0.2.0\r\n{}Connection: close\r\n\r\n",
+        clean_path, host, range_hdr
     );
     tcp_send(lp, req.as_bytes());
 
     let mut resp = Vec::new();
-    for _ in 0..40 {
+    let mut idle_ticks = 0usize;
+    loop {
         poll_network();
         let chunk = tcp_take_rx(lp);
         if !chunk.is_empty() {
             resp.extend_from_slice(&chunk);
-        } else if !resp.is_empty() {
-            break;
+            idle_ticks = 0;
+        } else {
+            idle_ticks += 1;
+            let closed = {
+                let lock = NET.lock().unwrap();
+                lock.as_ref()
+                    .and_then(|n| n.tcp_sockets.get(&lp))
+                    .map(|s| s.state == TcpState::CloseWait || s.state == TcpState::Closed)
+                    .unwrap_or(true)
+            };
+            if closed && idle_ticks >= 3 {
+                break;
+            }
+            if idle_ticks >= 150 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+
     if resp.is_empty() {
-        return Err("empty response from remote share".into());
+        return Err("empty HTTP response".into());
     }
-    let text = String::from_utf8_lossy(&resp).to_string();
-    if let Some((_, body)) = text.split_once("\r\n\r\n") {
-        Ok(body.to_string())
+    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n") {
+        let hdr = String::from_utf8_lossy(&resp[..pos]);
+        if hdr.starts_with("HTTP/1.1 404") || hdr.starts_with("HTTP/1.0 404") {
+            return Err("HTTP 404 Not Found".into());
+        }
+        Ok(resp[pos + 4..].to_vec())
     } else {
-        Ok(text)
+        Ok(resp)
     }
+}
+
+pub fn http_get_url(url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let (host_port, path) = match stripped.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{}", p)),
+        None => (stripped, "/".to_string()),
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
+        None => (host_port, 80),
+    };
+    let ip = resolve_dns_sync(host)?;
+    http_get_raw(ip, port, host, &path)
+}
+
+pub fn fetch_net_share_bytes(share_name: &str, rel_path: &str) -> Result<Vec<u8>, String> {
+    let mount = list_net_mounts()
+        .into_iter()
+        .find(|m| m.name.eq_ignore_ascii_case(share_name))
+        .ok_or_else(|| format!("mount '/net/{}' not found", share_name))?;
+    let host_str = format!("{}.{}.{}.{}", mount.ip[0], mount.ip[1], mount.ip[2], mount.ip[3]);
+    let encoded_path = rel_path.trim_start_matches('/').replace(' ', "%20");
+    http_get_raw(mount.ip, mount.port, &host_str, &format!("/{}", encoded_path))
+}
+
+pub fn http_get_raw(ip: [u8; 4], port: u16, host: &str, path: &str) -> Result<Vec<u8>, String> {
+    http_get_range(ip, port, host, path, None)
+}
+
+pub fn fetch_net_server_info() -> Result<String, String> {
+    fetch_net_server_info_from([10, 0, 2, 2], 8000)
+}
+
+pub fn fetch_net_server_info_from(ip: [u8; 4], port: u16) -> Result<String, String> {
+    let host = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let bytes = http_get_raw(ip, port, &host, "/api/info")?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+pub fn fetch_net_catalog_lines() -> Result<Vec<(u32, usize, String, String)>, String> {
+    fetch_net_catalog_lines_from([10, 0, 2, 2], 8000)
+}
+
+pub fn fetch_net_catalog_lines_from(ip: [u8; 4], port: u16) -> Result<Vec<(u32, usize, String, String)>, String> {
+    let host = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    let bytes = http_get_raw(ip, port, &host, "/api/catalog")?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(4, '|');
+        if let (Some(id_s), Some(sz_s), Some(st), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next()) {
+            if let Ok(id) = id_s.parse::<u32>() {
+                let sz = sz_s.parse::<usize>().unwrap_or(0);
+                out.push((id, sz, st.to_string(), name.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn fetch_net_share_file(share_name: &str, rel_path: &str) -> Result<String, String> {
+    let bytes = fetch_net_share_bytes(share_name, rel_path)?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+pub fn list_net_share_entries(share_name: &str, sub_path: &str) -> Result<Vec<(String, bool, usize)>, String> {
+    let clean = sub_path.trim_matches('/');
+    let query_path = if clean.is_empty() {
+        "?eos_list=1".to_string()
+    } else {
+        format!("{}?eos_list=1", clean)
+    };
+    let body = fetch_net_share_file(share_name, &query_path)?;
+    let mut items = Vec::new();
+    for line in body.lines() {
+        let mut parts = line.splitn(3, '|');
+        if let (Some(kind), Some(sz_s), Some(name)) = (parts.next(), parts.next(), parts.next()) {
+            let is_dir = kind == "D";
+            let sz = sz_s.parse::<usize>().unwrap_or(0);
+            if !name.is_empty() {
+                items.push((name.to_string(), is_dir, sz));
+            }
+        }
+    }
+    Ok(items)
 }
 
 pub fn renew_dhcp_sync() -> Vec<String> {

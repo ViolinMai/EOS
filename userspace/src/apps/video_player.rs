@@ -125,6 +125,8 @@ pub struct VideoPlayerApp {
     pub is_fullscreen: bool,
     pub always_on_top: bool,
     last_mouse_move: Instant,
+    dragging_seek: bool,
+    dragging_volume: bool,
 }
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 1.5, 2.0];
@@ -173,6 +175,8 @@ impl VideoPlayerApp {
             is_fullscreen: false,
             always_on_top: false,
             last_mouse_move: Instant::now(),
+            dragging_seek: false,
+            dragging_volume: false,
         }
     }
 
@@ -261,7 +265,37 @@ impl VideoPlayerApp {
             return;
         }
 
-        let attempts = [format!("/{}", path.trim_start_matches('/')), path.to_string()];
+        let _ = std::fs::remove_file("/tmp/eos_net_stream.media");
+        let clean_net = path.trim_start_matches('/');
+        let resolved_ram = if clean_net.starts_with("net/") || path.starts_with("http://") || path.starts_with("https://") {
+            self.status = format!("Streaming from Linux share into RAM: {} ...", path);
+            let fetched = if let Some(rest) = clean_net.strip_prefix("net/") {
+                let (share, rel) = rest.split_once('/').unwrap_or((rest, ""));
+                crate::net_manager::fetch_net_share_bytes(share, rel)
+            } else {
+                crate::net_manager::http_get_url(path)
+            };
+            match fetched {
+                Ok(bytes) => {
+                    let ram_path = "/tmp/eos_net_stream.media".to_string();
+                    if std::fs::write(&ram_path, &bytes).is_ok() {
+                        Some(ram_path)
+                    } else {
+                        self.status = format!("Failed buffering network video ({} KB)", bytes.len() / 1024);
+                        return;
+                    }
+                }
+                Err(e) => {
+                    self.status = format!("Network stream error: {}", e);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        let target_path = resolved_ram.as_deref().unwrap_or(path);
+        let attempts = [format!("/{}", target_path.trim_start_matches('/')), target_path.to_string()];
         for p in &attempts {
             if let Ok(mut dec) = FfmpegDecoder::open(p) {
                 self.duration_ms = dec.meta.duration_ms.max(1000);
@@ -617,16 +651,56 @@ impl Widget for VideoPlayerApp {
     }
 
     fn handle_mouse(&mut self, mx: i32, my: i32, pressed: bool) -> bool {
+        let theme = get_theme();
+        let seek_x = self.bounds.x + theme.pt(12.0);
+        let seek_w = (self.bounds.w - theme.pt(24.0)).max(20);
+        let gap = theme.pt(5.0);
+        let widths = [theme.pt(46.0), theme.pt(34.0), theme.pt(34.0), theme.pt(42.0), theme.pt(32.0), theme.pt(42.0), theme.pt(34.0), theme.pt(40.0), theme.pt(40.0)];
+        let vol_x = seek_x + widths.iter().map(|&bw| bw + gap).sum::<i32>();
+        let vol_w = theme.pt(76.0);
+
+        if !pressed {
+            self.dragging_seek = false;
+            self.dragging_volume = false;
+            if self.bounds.contains(mx, my) {
+                self.last_mouse_move = Instant::now();
+                return true;
+            }
+            return false;
+        }
+
+        // Captured drag continues smoothly even when cursor leaves slider or window bounds
+        if self.dragging_seek {
+            self.last_mouse_move = Instant::now();
+            if self.duration_ms > 0 {
+                let ratio = ((mx - seek_x) as f32 / seek_w as f32).clamp(0.0, 1.0);
+                let target = (ratio * self.duration_ms as f32) as i64;
+                if let Some(ref mut dec) = self.decoder {
+                    if dec.seek_ms(target) {
+                        self.current_ms = target;
+                        self.next_frame_at = Instant::now();
+                        if self.frame_w > 0 && self.frame_h > 0 {
+                            let _ = dec.next_frame(&mut self.frame_buf, self.frame_w, self.frame_h);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if self.dragging_volume {
+            self.last_mouse_move = Instant::now();
+            let pct = (((mx - vol_x) as f32 / vol_w.max(1) as f32) * 100.0).clamp(0.0, 100.0) as u8;
+            self.set_volume(pct);
+            return true;
+        }
+
         if !self.bounds.contains(mx, my) { return false; }
         self.last_mouse_move = Instant::now();
-        if !pressed { return true; }
 
-        let theme = get_theme();
         let osd_h = theme.pt(54.0);
         let vid_h = if self.is_fullscreen { self.bounds.h } else { (self.bounds.h - osd_h).max(theme.pt(80.0)) };
         let osd_y = if self.is_fullscreen { self.bounds.y + self.bounds.h - osd_h } else { self.bounds.y + vid_h };
 
-        // Center "Open Video" button on Idle Screen
         if self.decoder.is_none() && my < osd_y {
             let cx = self.bounds.x + self.bounds.w / 2;
             let cy = self.bounds.y + vid_h / 2;
@@ -639,9 +713,8 @@ impl Widget for VideoPlayerApp {
             }
         }
 
-        let seek_x = self.bounds.x + theme.pt(12.0);
-        let seek_w = (self.bounds.w - theme.pt(24.0)).max(20);
         if my >= osd_y && my <= osd_y + theme.pt(18.0) && self.duration_ms > 0 {
+            self.dragging_seek = true;
             let ratio = ((mx - seek_x) as f32 / seek_w as f32).clamp(0.0, 1.0);
             let target = (ratio * self.duration_ms as f32) as i64;
             if let Some(ref mut dec) = self.decoder {
@@ -658,9 +731,7 @@ impl Widget for VideoPlayerApp {
 
         let btn_y = osd_y + theme.pt(20.0);
         let btn_h = theme.pt(26.0);
-        let gap = theme.pt(5.0);
         if my >= btn_y && my <= btn_y + btn_h {
-            let widths = [theme.pt(46.0), theme.pt(34.0), theme.pt(34.0), theme.pt(42.0), theme.pt(32.0), theme.pt(42.0), theme.pt(34.0), theme.pt(40.0), theme.pt(40.0)];
             let mut bx = seek_x;
             for (idx, bw) in widths.iter().enumerate() {
                 if mx >= bx && mx <= bx + *bw {
@@ -680,10 +751,9 @@ impl Widget for VideoPlayerApp {
                 }
                 bx += *bw + gap;
             }
-            // Interactive Volume Slider click
-            let vol_w = theme.pt(76.0);
-            if mx >= bx && mx <= bx + vol_w {
-                let pct = (((mx - bx) as f32 / vol_w.max(1) as f32) * 100.0).clamp(0.0, 100.0) as u8;
+            if mx >= vol_x && mx <= vol_x + vol_w {
+                self.dragging_volume = true;
+                let pct = (((mx - vol_x) as f32 / vol_w.max(1) as f32) * 100.0).clamp(0.0, 100.0) as u8;
                 self.set_volume(pct);
                 return true;
             }

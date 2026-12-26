@@ -93,7 +93,7 @@ pub fn run_code(code: &str) -> Result<String, String> {
     #[cfg(not(eos_cpython))]
     {
         let _ = code;
-        Err("CPython 3.12 static library not linked yet. Run `./build_cpython_musl.sh` on host, then rebuild EOS.".into())
+        Err("CPython 3.12 static library not linked yet. Run `./tools/vendor/build_cpython_musl.sh` on host, then rebuild EOS.".into())
     }
 }
 

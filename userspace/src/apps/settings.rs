@@ -7,6 +7,7 @@ enum SettingsTab {
     Appearance,
     Wallpapers,
     SystemHw,
+    About,
 }
 
 struct WallpaperItem {
@@ -80,6 +81,77 @@ impl SettingsApp {
             wallpapers_loaded: false,
             wp_scroll: 0,
             status_msg: "Instant launch — Wallpapers load lazily when opened.".into(),
+        }
+    }
+
+    fn apply_update_package(&mut self, picked_path: &str) {
+        let clean = picked_path.trim_start_matches('/');
+        let data = match fs::read(clean).or_else(|_| fs::read(picked_path)) {
+            Ok(b) if !b.is_empty() => b,
+            _ => {
+                self.status_msg = format!("Update failed: cannot read '{}'", picked_path);
+                return;
+            }
+        };
+
+        let mut extracted_kernel: Option<Vec<u8>> = None;
+        let mut extracted_initrd: Option<Vec<u8>> = None;
+        let mut off = 0usize;
+
+        while off + 512 <= data.len() {
+            let hdr = &data[off..off + 512];
+            if hdr.iter().all(|&b| b == 0) { break; }
+            let name_raw = &hdr[..100];
+            let name_len = name_raw.iter().position(|&b| b == 0).unwrap_or(100);
+            let name = String::from_utf8_lossy(&name_raw[..name_len])
+                .trim()
+                .trim_start_matches("./")
+                .to_string();
+
+            let mut size = 0usize;
+            for &b in &hdr[124..136] {
+                if (b'0'..=b'7').contains(&b) {
+                    size = (size << 3) | ((b - b'0') as usize);
+                }
+            }
+
+            let data_start = off + 512;
+            let data_end = data_start.saturating_add(size);
+            if data_end > data.len() { break; }
+
+            if name.eq_ignore_ascii_case("EOS") {
+                extracted_kernel = Some(data[data_start..data_end].to_vec());
+            } else if name.eq_ignore_ascii_case("INITRD.TAR") {
+                extracted_initrd = Some(data[data_start..data_end].to_vec());
+            }
+
+            let blocks = (size + 511) / 512;
+            off = data_start + blocks * 512;
+        }
+
+        let mut applied = 0usize;
+        if let Some(k_bytes) = extracted_kernel {
+            for dst in ["EOS SHARE/EOS.NEW", "/EOS SHARE/EOS.NEW"] {
+                if fs::write(dst, &k_bytes).is_ok() {
+                    applied += 1;
+                    break;
+                }
+            }
+        }
+        if let Some(i_bytes) = extracted_initrd {
+            for dst in ["EOS SHARE/INITRD.NEW", "/EOS SHARE/INITRD.NEW"] {
+                if fs::write(dst, &i_bytes).is_ok() {
+                    applied += 1;
+                    break;
+                }
+            }
+        }
+
+        if applied > 0 {
+            self.status_msg = format!("Staged {} update payload(s) from '{}'", applied, picked_path);
+            crate::framework::portal::push_toast("EOS Update Ready", &self.status_msg);
+        } else {
+            self.status_msg = format!("Loaded '{}' ({} B) — no EOS/INITRD archive entries found", picked_path, data.len());
         }
     }
 
@@ -175,11 +247,12 @@ impl Widget for SettingsApp {
         canvas.draw_line_h(x, y + tb_h, w, theme.border_window);
 
         let tabs = [
-            (SettingsTab::Appearance, "Appearance & Theme", "settings"),
+            (SettingsTab::Appearance, "Appearance", "settings"),
             (SettingsTab::Wallpapers, "Wallpapers", "image"),
-            (SettingsTab::SystemHw, "System & Hardware", "lighthouse"),
+            (SettingsTab::SystemHw, "Hardware", "lighthouse"),
+            (SettingsTab::About, "About & Update", "tune"),
         ];
-        let tab_w = theme.pt(160.0);
+        let tab_w = theme.pt(132.0);
         for (i, (t, lbl, ic)) in tabs.iter().enumerate() {
             let tx = x + pad + (i as i32 * (tab_w + theme.pt(6.0)));
             let ty = y + theme.pt(4.0);
@@ -333,10 +406,38 @@ impl Widget for SettingsApp {
                 let aud = if sdk::audio::is_available() { "Intel AC'97 Hardware Audio (48kHz Stereo ACTIVE)" } else { "OFF" };
                 let heap_mb = sdk::agent::query_kernel_heap_used() as f32 / (1024.0 * 1024.0);
 
+                let render_mode = if gpu.hw_scanout {
+                    "HARDWARE RENDERING (VirtIO-GPU Scanout)"
+                } else {
+                    "SOFTWARE RENDERING (CPU + PAT Write-Combining)"
+                };
+                let render_col = if gpu.hw_scanout { 0xFF34D399 } else { 0xFFFBBF24 };
+
                 canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(14.0), "EOS Hardware & Kernel Configuration", 0xFF38BDF8, theme.font_title());
-                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(44.0), &format!("Graphics Adapter : {} ({}x{})", gpu.backend_name(), gpu.width, gpu.height), theme.text_primary, theme.font_body());
-                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(68.0), &format!("Audio Subsystem  : {}", aud), theme.text_primary, theme.font_body());
-                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(92.0), &format!("Kernel Heap Used : {:.1} MB  |  Architecture: Multi-Process Isolated ELF", heap_mb), theme.text_secondary, theme.font_caption());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(44.0), &format!("Render Mode      : {}", render_mode), render_col, theme.font_body());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(68.0), &format!("Graphics Adapter : {} ({}x{})", gpu.backend_name(), gpu.width, gpu.height), theme.text_primary, theme.font_body());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(92.0), &format!("Audio Subsystem  : {}", aud), theme.text_primary, theme.font_body());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(116.0), &format!("Kernel Heap Used : {:.1} MB  |  Architecture: Multi-Process Isolated ELF", heap_mb), theme.text_secondary, theme.font_caption());
+            }
+            SettingsTab::About => {
+                canvas.draw_rect(x + pad, cy, cw, ch, theme.bg_panel, 8);
+                canvas.draw_rect_outline(x + pad, cy, cw, ch, theme.border_window, 8);
+
+                let ver = env!("EOS_VERSION");
+                let commit = env!("EOS_GIT_COMMIT");
+                let build_date = env!("EOS_BUILD_DATE");
+
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(14.0), "About EOS Operating System", 0xFF38BDF8, theme.font_title());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(46.0), &format!("Version          : EOS {} (x86_64 SMP)", ver), theme.text_primary, theme.font_body());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(70.0), &format!("Git Commit       : {}", commit), theme.text_primary, theme.font_body());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(94.0), &format!("Last Update Date : {}", build_date), theme.text_primary, theme.font_body());
+                canvas.draw_text(x + pad + theme.pt(14.0), cy + theme.pt(122.0), "Unified Update Format: .eosu (Compatible with QEMU & Bare-Metal)", theme.text_secondary, theme.font_caption());
+
+                let ubtn_y = cy + theme.pt(154.0);
+                let ubtn_w = theme.pt(210.0);
+                let ubtn_h = theme.pt(32.0);
+                canvas.draw_rect(x + pad + theme.pt(14.0), ubtn_y, ubtn_w, ubtn_h, theme.accent, 6);
+                canvas.draw_text(x + pad + theme.pt(26.0), ubtn_y + theme.pt(7.0), "Load Update Package (.eosu)", 0xFFFFFFFF, theme.font_caption());
             }
         }
 
@@ -350,11 +451,15 @@ impl Widget for SettingsApp {
 
         let theme = get_theme();
         let pad = theme.pt(12.0);
+        if let Some(picked) = crate::framework::portal::take_completed_file_pick("Settings") {
+            self.apply_update_package(&picked);
+        }
+
         let tb_h = theme.pt(36.0);
-        let tab_w = theme.pt(160.0);
+        let tab_w = theme.pt(132.0);
 
         if my >= self.bounds.y && my <= self.bounds.y + tb_h {
-            for i in 0..3 {
+            for i in 0..4 {
                 let tx = self.bounds.x + pad + (i as i32 * (tab_w + theme.pt(6.0)));
                 if mx >= tx && mx <= tx + tab_w {
                     self.tab = match i {
@@ -366,7 +471,8 @@ impl Widget for SettingsApp {
                             }
                             SettingsTab::Wallpapers
                         }
-                        _ => SettingsTab::SystemHw,
+                        2 => SettingsTab::SystemHw,
+                        _ => SettingsTab::About,
                     };
                     return true;
                 }
@@ -489,6 +595,24 @@ impl Widget for SettingsApp {
                 }
             }
             SettingsTab::SystemHw => {}
+            SettingsTab::About => {
+                let ubtn_y = cy + theme.pt(154.0);
+                let ubtn_w = theme.pt(210.0);
+                let ubtn_h = theme.pt(32.0);
+                if mx >= self.bounds.x + pad + theme.pt(14.0)
+                    && mx <= self.bounds.x + pad + theme.pt(14.0) + ubtn_w
+                    && my >= ubtn_y
+                    && my <= ubtn_y + ubtn_h
+                {
+                    let _ = crate::framework::portal::request_portal(PortalRequest {
+                        kind: PortalKind::FilePicker,
+                        caller: "Settings".into(),
+                        payload: "eosu,tar".into(),
+                    });
+                    self.status_msg = "Choose an .eosu update package via FilePicker...".into();
+                    return true;
+                }
+            }
         }
         true
     }
@@ -498,9 +622,9 @@ impl Widget for SettingsApp {
         let theme = get_theme();
         let card_h = theme.pt(76.0) + theme.pt(8.0);
         let max_s = ((self.wallpapers.len() as i32) * card_h - theme.pt(240.0)).max(0);
-        if dy > 0 {
+        if dy < 0 {
             self.wp_scroll = (self.wp_scroll + card_h).min(max_s);
-        } else if dy < 0 {
+        } else if dy > 0 {
             self.wp_scroll = (self.wp_scroll - card_h).max(0);
         }
         true

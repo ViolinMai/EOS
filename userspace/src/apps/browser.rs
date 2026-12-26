@@ -46,28 +46,31 @@ impl BrowserApp {
         self.loading = true;
         self.scroll_y = 0;
         self.results.clear();
-        self.status_text = format!("Searching for '{}' via network gateway...", query);
 
-        let clean_q = query.strip_prefix("google:").unwrap_or(&query).trim();
-        let path = format!("/search?q={}", clean_q.replace(' ', "+"));
-
-        let target_ip = [10, 0, 2, 2];
-        let host = "10.0.2.2";
-
-        let sock_port = {
-            let mut lock = NET.lock().unwrap();
-            if let Some(net) = lock.as_mut() {
-                net.http_get(target_ip, host, &path)
-            } else {
-                0
-            }
+        let url = if query.starts_with("http://") || query.starts_with("https://") || query.contains('.') {
+            query.clone()
+        } else {
+            let clean_q = query.strip_prefix("google:").unwrap_or(&query).trim();
+            format!("http://10.0.2.2:8000/{}", clean_q.replace(' ', "%20"))
         };
 
-        if sock_port != 0 {
-            self.active_sock = Some(sock_port);
-        } else {
-            self.loading = false;
-            self.status_text = "Network subsystem unavailable.".to_string();
+        self.status_text = format!("Fetching {} ...", url);
+        match crate::net_manager::http_get_url(&url) {
+            Ok(bytes) => {
+                let content = String::from_utf8_lossy(&bytes).to_string();
+                self.parse_html_results(&content);
+                self.loading = false;
+                self.status_text = format!("Loaded {} ({} bytes)", url, bytes.len());
+            }
+            Err(e) => {
+                self.loading = false;
+                self.status_text = format!("Network Error: {}", e);
+                self.results.push(SearchResultItem {
+                    title: "Connection Failed".to_string(),
+                    snippet: e,
+                    url,
+                });
+            }
         }
     }
 

@@ -5,6 +5,10 @@ edition = "2021"
 
 [workspace]
 
+[features]
+default = []
+baremetal = []
+
 [dependencies]
 zune-jpeg = { version = "0.4.13", default-features = false }
 rusttype = { version = "0.9.3", default-features = true }

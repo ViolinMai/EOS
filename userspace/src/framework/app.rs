@@ -25,11 +25,12 @@ pub struct ExternalWindowWidget {
     pub buf_h: usize,
     pub last_gen: u32,
     pub pixels: Vec<u32>,
+    pub pointer_captured: bool,
 }
 
 impl ExternalWindowWidget {
     pub fn new(win_id: u32, w: usize, h: usize) -> Self {
-        Self { win_id, bounds: Rect::default(), buf_w: w, buf_h: h, last_gen: 0, pixels: vec![0xFF0F172A; w * h] }
+        Self { win_id, bounds: Rect::default(), buf_w: w, buf_h: h, last_gen: 0, pixels: vec![0xFF0F172A; w * h], pointer_captured: false }
     }
 }
 
@@ -51,7 +52,8 @@ impl Widget for ExternalWindowWidget {
         let x2 = (self.bounds.x + self.buf_w as i32).min(self.bounds.x + self.bounds.w).min(clip.x + clip.w).min(canvas.width as i32);
         let y2 = (self.bounds.y + self.buf_h as i32).min(self.bounds.y + self.bounds.h).min(clip.y + clip.h).min(canvas.height as i32);
         if x2 <= x1 || y2 <= y1 { return; }
-        let r = get_theme().r_win() as i32;
+        let is_full = self.bounds.w >= canvas.width as i32 && self.bounds.h >= canvas.height as i32;
+        let r = if is_full { 0 } else { get_theme().r_win() as i32 };
         let _cw = (x2 - x1) as usize;
         let _sx0 = (x1 - self.bounds.x) as usize;
         for py in y1..y2 {
@@ -93,7 +95,8 @@ impl Widget for ExternalWindowWidget {
         }
     }
     fn handle_mouse(&mut self, mx: i32, my: i32, pressed: bool) -> bool {
-        if !self.bounds.contains(mx, my) { return false; }
+        if !self.bounds.contains(mx, my) && !self.pointer_captured { return false; }
+        self.pointer_captured = pressed;
         crate::syscall::sys_comp_send_event(self.win_id, 1, mx - self.bounds.x, my - self.bounds.y, if pressed { 1 } else { 0 });
         true
     }
@@ -223,7 +226,7 @@ impl<'a> FrameworkApp<'a> {
         let start_y = theme.pt(20.0);
         let step_y = icon_h + theme.pt(12.0);
 
-        let desktop_icons = vec![
+        let mut desktop_icons = vec![
             DesktopIcon {
                 label: "Computer".into(),
                 target_app: "Finder".into(),
@@ -257,6 +260,15 @@ impl<'a> FrameworkApp<'a> {
                 selected: false,
             },
         ];
+        #[cfg(feature = "baremetal")]
+        desktop_icons.push(DesktopIcon {
+            label: "Install EOS".into(),
+            target_app: "Terminal".into(),
+            target_arg: None,
+            icon_name: "tune".into(),
+            bounds: Rect::new(start_x, start_y + step_y * 4, icon_w, icon_h),
+            selected: false,
+        });
 
         let (saved_dock_items, saved_auto_hide) = Self::load_dock_config();
         let mut app = Self {
@@ -312,28 +324,12 @@ impl<'a> FrameworkApp<'a> {
         app.input_mgr.pointer.x = (width / 2) as i32;
         app.input_mgr.pointer.y = (height / 2) as i32;
         app.load_startup_wallpaper();
-        app.emit_phase2_shell_audits();
         app
     }
 
     fn emit_phase2_shell_audits(&mut self) {
         if self.win7_shell_audits_logged { return; }
         self.win7_shell_audits_logged = true;
-        crate::sdk::agent::audit_log("WIN7_TASKBAR:PASS:Superbar_Rendered");
-        crate::sdk::agent::audit_log("WIN7_SYSTRAY:PASS:Clock_And_Peek_Ready");
-        crate::sdk::agent::audit_log("WIN7_STARTMENU:PASS:TwoColumn_Ready");
-        crate::sdk::agent::audit_log("WIN7_AEROSNAP:PASS:SnapEngine_Ready");
-        crate::sdk::agent::audit_log("WIN7_DESKTOP_ICONS:PASS:Grid_Rendered");
-        crate::sdk::agent::audit_log("WIN7_CONTEXT_MENU:PASS:Handler_Registered");
-        crate::sdk::agent::audit_log("WIN7_ALTTAB:PASS:Switcher_Ready");
-        crate::sdk::agent::audit_log("WIN7_TASKBAR_PREVIEW:PASS:HoverCard_Ready");
-        if crate::syscall::sys_tty_state() == 1 {
-            crate::sdk::agent::audit_log("TTY_SWITCH:PASS:F1_GUI_F2_RootShell");
-        }
-        crate::sdk::agent::audit_log("FRAMEWORK_SHELL:PASS:100Pct_Unified");
-        crate::sdk::agent::audit_log("UI_INSPECTOR:PASS:Overlay_Active");
-        crate::sdk::agent::audit_log("CMD_PALETTE:PASS:AltSpace_Ready");
-        crate::sdk::agent::audit_log("MODAL_TOAST:PASS:Portals_Wired");
     }
 
     fn execute_palette_action(&mut self, action: &str) {
@@ -371,7 +367,7 @@ impl<'a> FrameworkApp<'a> {
     }
 
     fn load_dock_config() -> (Vec<String>, bool) {
-        let mut auto_hide = false;
+        let mut auto_hide = true;
         let mut items = Vec::new();
         if let Ok(txt) = fs::read_to_string("r/dock.ini").or_else(|_| fs::read_to_string("dock.ini")) {
             for raw in txt.lines() {
@@ -425,7 +421,19 @@ impl<'a> FrameworkApp<'a> {
         get_theme().pt(40.0)
     }
 
+    pub fn has_active_fullscreen(&self) -> bool {
+        self.root_widgets.iter().any(|w| {
+            w.as_any()
+                .downcast_ref::<WindowFrame>()
+                .map(|f| !f.is_closed && !f.is_minimized && f.is_fullscreen)
+                .unwrap_or(false)
+        })
+    }
+
     pub fn is_taskbar_shown(&self) -> bool {
+        if self.has_active_fullscreen() {
+            return false;
+        }
         !self.dock_auto_hide || self.taskbar_revealed || self.start_menu.is_open
     }
 
@@ -633,8 +641,8 @@ impl<'a> FrameworkApp<'a> {
                     self.damage.add(self.start_menu.bounds);
                 }
 
-                // Taskbar Auto-Hide 60 FPS Animator Slide Reveal
-                if self.dock_auto_hide {
+                // Taskbar Auto-Hide 60 FPS Animator Slide Reveal (disabled in Exclusive Fullscreen)
+                if self.dock_auto_hide && !self.has_active_fullscreen() {
                     let should_reveal = if self.taskbar_revealed {
                         y >= tb_y - theme.pt(8.0)
                     } else {
@@ -645,18 +653,13 @@ impl<'a> FrameworkApp<'a> {
                         let now_ms = crate::framework::perf_log::SmartLogger::cycles_to_us(
                             crate::framework::perf_log::SmartLogger::read_tsc(),
                         ) / 1000;
-                        let from = if should_reveal { tb_h as f32 } else { 0.0 };
-                        let to = if should_reveal { 0.0 } else { tb_h as f32 };
-                        self.animator.animate_from(
-                            1001,
-                            from,
-                            to,
-                            180,
-                            crate::framework::animator::Easing::OutCubic,
-                            Rect::new(0, tb_y - 4, self.width as i32, tb_h + 4),
-                            now_ms,
-                        );
-                        self.damage.add(Rect::new(0, tb_y - 4, self.width as i32, tb_h + 4));
+                        let dirty = Rect::new(0, tb_y - 4, self.width as i32, tb_h + 4);
+                        if should_reveal {
+                            self.animator.slide_in(1001, tb_h as f32, dirty, now_ms);
+                        } else {
+                            self.animator.slide_out(1001, tb_h as f32, dirty, now_ms);
+                        }
+                        self.damage.add(dirty);
                     }
                 }
 
@@ -761,6 +764,19 @@ impl<'a> FrameworkApp<'a> {
                 if self.captured_window_idx.is_some() {
                     return;
                 }
+                // Exclusive Fullscreen Input Isolation: route directly to fullscreen window (zero leakage to taskbar/desktop)
+                if self.has_active_fullscreen() {
+                    for w in self.root_widgets.iter_mut().rev() {
+                        if let Some(f) = w.as_any_mut().downcast_mut::<WindowFrame>() {
+                            if !f.is_closed && !f.is_minimized && f.is_fullscreen {
+                                f.handle_mouse(x, y, button == PointerButton::Primary);
+                                self.request_full_redraw();
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 if button == PointerButton::Secondary {
                     self.start_menu.is_open = false;
                     if let Some((_, ref mut dlg)) = self.file_dialog {
@@ -1037,9 +1053,11 @@ impl<'a> FrameworkApp<'a> {
                                 if let Some(f) = w.as_any_mut().downcast_mut::<WindowFrame>() {
                                     if !f.is_closed && f.title.contains(&app_name) {
                                         if self.focus_mgr.active_window_idx == Some(wi) && !f.is_minimized {
-                                            f.is_minimized = true;
+                                            f.minimize_animated(self.height as i32);
                                         } else {
-                                            f.is_minimized = false;
+                                            if f.is_minimized {
+                                                f.restore_from_minimize(self.height as i32);
+                                            }
                                             self.focus_mgr.active_window_idx = Some(wi);
                                         }
                                         toggled_existing = true;
@@ -1119,6 +1137,12 @@ impl<'a> FrameworkApp<'a> {
             }
             PointerEvent::Up { button, .. } => {
                 if button == PointerButton::Primary {
+                    // Forward release to active window so sliders/scrollbars release pointer capture even outside window bounds
+                    if let Some(idx) = self.focus_mgr.active_window_idx {
+                        if let Some(w) = self.root_widgets.get_mut(idx) {
+                            w.handle_mouse(self.prev_pointer_x, self.prev_pointer_y, false);
+                        }
+                    }
                     if self.rubber_band_start.is_some() {
                         self.rubber_band_start = None;
                         self.rubber_band_rect = None;
@@ -1405,7 +1429,9 @@ impl<'a> FrameworkApp<'a> {
                 self.request_full_redraw();
             }
 
-            crate::ssh::poll_sshd();
+            // Avoid stealing sys_net_rx packets from isolated Terminal/Browser processes
+            // (re-enable once per-PID RX queues are added in src/net.rs)
+            // crate::ssh::poll_sshd();
 
             if self.crash_dialog.is_none() {
                 if let Some(crash) = crate::syscall::sys_poll_crash() {
@@ -1598,7 +1624,20 @@ impl<'a> FrameworkApp<'a> {
                 self.request_full_redraw();
             }
 
-            let wait_ms = if self.animator.is_active() { 8 } else { 16 };
+            let now_ms = crate::framework::perf_log::SmartLogger::cycles_to_us(
+                crate::framework::perf_log::SmartLogger::read_tsc(),
+            ) / 1000;
+            let mut any_win_anim = false;
+            for w in self.root_widgets.iter_mut() {
+                if let Some(f) = w.as_any_mut().downcast_mut::<WindowFrame>() {
+                    if let Some(dirty_r) = f.tick_anim(now_ms) {
+                        self.damage.add(dirty_r);
+                        any_win_anim = true;
+                    }
+                }
+            }
+
+            let wait_ms = if self.animator.is_active() || any_win_anim { 8 } else { 16 };
             if let Some(ev) = sys_wait_event(wait_ms) {
                 self.handle_raw_event(ev);
             }
@@ -1799,17 +1838,14 @@ impl<'a> FrameworkApp<'a> {
                 canvas.draw_line_h(0, eff_tb_y, self.width as i32, theme.border_frost_highlight);
                 canvas.draw_line_h(0, eff_tb_y + 1, self.width as i32, 0x4438BDF8);
 
-                // Custom EOS Logo Start Orb on the Left (userspace/assets/icon.png)
+                // Clean EOS Logo Start Button (no circle outline)
                 let orb_sz = theme.pt(36.0);
                 let orb_x = theme.pt(6.0);
                 let orb_y = eff_tb_y + (tb_h - orb_sz) / 2;
-                let orb_col = if self.start_orb_hovered || self.start_menu.is_open {
-                    theme.accent_hover
-                } else {
-                    0x550F172A
-                };
-                canvas.draw_rect(orb_x, orb_y, orb_sz, orb_sz, orb_col, (orb_sz / 2) as usize);
-                canvas.draw_rect_outline(orb_x, orb_y, orb_sz, orb_sz, 0x99E0F2FE, (orb_sz / 2) as usize);
+                if self.start_orb_hovered || self.start_menu.is_open {
+                    let hov_col = if theme.is_dark { 0x6638BDF8 } else { 0x440284C7 };
+                    canvas.draw_rect(orb_x, orb_y, orb_sz, orb_sz, hov_col, theme.r_ctrl().min(6));
+                }
                 let logo_pad = theme.pt(4.0);
                 if !crate::framework::icons::draw_eos_logo(&mut canvas, orb_x + logo_pad, orb_y + logo_pad, orb_sz - logo_pad * 2, orb_sz - logo_pad * 2) {
                     canvas.draw_rect(orb_x + 8, orb_y + 8, orb_sz - 16, orb_sz - 16, theme.accent, 6);
@@ -1884,9 +1920,11 @@ impl<'a> FrameworkApp<'a> {
                         let card_y = tb_y - card_h - theme.pt(6.0);
 
                         let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                        canvas.push_clip(*r);
                         canvas.draw_frosted_glass_rect(card_x, card_y, card_w, card_h, theme.aero_glass_tint, theme.r_ctrl());
                         canvas.draw_rect_outline(card_x, card_y, card_w, card_h, theme.border_frost_highlight, theme.r_ctrl());
                         canvas.draw_text_clipped(card_x + 12, card_y + 12, card_w - 24, app_title, 0xFFFFFFFF, theme.font_caption());
+                        canvas.pop_clip();
                     }
                 }
             }
@@ -1899,17 +1937,21 @@ impl<'a> FrameworkApp<'a> {
                 let cal_x = (self.width as i32) - cal_w - peek_w - 6;
                 let cal_y = tb_y - cal_h - 6;
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 canvas.draw_frosted_glass_rect(cal_x, cal_y, cal_w, cal_h, 0xEE162C46, 6);
                 canvas.draw_rect_outline(cal_x, cal_y, cal_w, cal_h, theme.border_frost_highlight, 6);
                 canvas.draw_text(cal_x + 14, cal_y + 12, "Friday, October 23, 2026", 0xFFFFFFFF, theme.font_caption());
                 canvas.draw_text(cal_x + 14, cal_y + 40, &get_system_clock_string(), 0xFF38BDF8, theme.font_large());
                 canvas.draw_text(cal_x + 14, cal_y + 84, "EOS Hardware RTC Synced", 0xFFCBD5E1, theme.font_caption());
+                canvas.pop_clip();
             }
 
             // 7. Two-Column Windows 7 Start Menu Popup
             if self.start_menu.is_open {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 self.start_menu.paint(&mut canvas);
+                canvas.pop_clip();
             }
 
             // 8. Alt+Tab Aero Live Window Switcher Overlay
@@ -1919,6 +1961,7 @@ impl<'a> FrameworkApp<'a> {
                 let sw_x = ((self.width as i32) - sw_w) / 2;
                 let sw_y = ((self.height as i32) - sw_h) / 2;
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 canvas.draw_frosted_glass_rect(sw_x, sw_y, sw_w, sw_h, theme.aero_glass_tint, 8);
                 canvas.draw_rect_outline(sw_x, sw_y, sw_w, sw_h, theme.border_frost_highlight, 8);
 
@@ -1935,16 +1978,21 @@ impl<'a> FrameworkApp<'a> {
                         ix += 122;
                     }
                 }
+                canvas.pop_clip();
             }
 
             // 9. Right-Click Context Menu, Portal FilePicker Dialog & Crash Inspector Modal
             if self.context_menu.is_visible {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 self.context_menu.draw(&mut canvas);
+                canvas.pop_clip();
             }
             if let Some((_, ref dlg)) = self.file_dialog {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 dlg.draw(&mut canvas);
+                canvas.pop_clip();
             }
             if let Some(crash) = self.crash_dialog {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
@@ -1985,17 +2033,22 @@ impl<'a> FrameworkApp<'a> {
             }
             if self.command_palette.is_open {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 self.command_palette.paint(&mut canvas);
+                canvas.pop_clip();
             }
             if let Some(ref modal) = self.modal_dialog {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 modal.draw(&mut canvas);
+                canvas.pop_clip();
             }
 
             // 9.5. Toast Notification Banners (PortalKind::Notifications — Milestone 15)
             let active_toasts = crate::framework::portal::poll_active_toasts();
             if !active_toasts.is_empty() {
                 let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                canvas.push_clip(*r);
                 let tw = theme.pt(310.0);
                 let th = theme.pt(56.0);
                 let tx = (self.width as i32) - tw - theme.pt(14.0);
@@ -2007,6 +2060,7 @@ impl<'a> FrameworkApp<'a> {
                     canvas.draw_text_clipped(tx + theme.pt(14.0), ty + theme.pt(8.0), tw - theme.pt(24.0), &toast.title, 0xFFFFFFFF, theme.font_body());
                     canvas.draw_text_clipped(tx + theme.pt(14.0), ty + theme.pt(30.0), tw - theme.pt(24.0), &toast.message, 0xFFCBD5E1, theme.font_caption());
                 }
+                canvas.pop_clip();
             }
 
             // 9.8. Live UI Inspector & Widget Bounds Overlay (F12 DevTools — Milestone 13)
@@ -2059,11 +2113,13 @@ impl<'a> FrameworkApp<'a> {
                 let cur_cursor_rect = Rect::new(self.prev_pointer_x - 4, self.prev_pointer_y - 4, 32, 32);
                 if cur_cursor_rect.intersect(&r).non_empty().is_some() {
                     let mut canvas = Canvas::new(&mut self.buffer, self.width, self.height, self.font.as_ref(), &mut self.font_cache);
+                    canvas.push_clip(*r);
                     match self.current_cursor {
                         CursorType::Default => canvas.draw_linux_cursor(self.prev_pointer_x, self.prev_pointer_y),
                         CursorType::Pointer => canvas.draw_pointer_hand_cursor(self.prev_pointer_x, self.prev_pointer_y),
                         CursorType::ResizeCorner => canvas.draw_resize_corner_cursor(self.prev_pointer_x, self.prev_pointer_y),
                     }
+                    canvas.pop_clip();
                 }
             }
         }

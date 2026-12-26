@@ -407,9 +407,9 @@ impl Widget for ScrollViewWidget {
     fn handle_scroll(&mut self, mx: i32, my: i32, dy: i32) -> bool {
         if !self.bounds.contains(mx, my) { return false; }
         let max_scroll = (self.content_height - self.bounds.h).max(0);
-        if dy > 0 {
+        if dy < 0 {
             self.scroll_y = (self.scroll_y + 32).min(max_scroll);
-        } else {
+        } else if dy > 0 {
             self.scroll_y = (self.scroll_y - 32).max(0);
         }
         self.layout(self.bounds.x, self.bounds.y, self.bounds.w, self.bounds.h);

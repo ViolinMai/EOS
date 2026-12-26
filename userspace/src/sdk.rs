@@ -93,6 +93,11 @@ pub mod agent {
         let _ = dispatch_agent_command(3, bytes.as_ptr(), bytes.len());
     }
 
+    pub fn emit_test_json(json: &str) {
+        let bytes = json.as_bytes();
+        let _ = dispatch_agent_command(7, bytes.as_ptr(), bytes.len());
+    }
+
     pub fn trigger_kernel_audit() -> i64 {
         dispatch_agent_command(4, core::ptr::null(), 0)
     }

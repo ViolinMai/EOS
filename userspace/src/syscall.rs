@@ -49,6 +49,63 @@ pub fn sys_net_mac(buf: &mut [u8; 6]) {
     }
 }
 
+pub fn sys_wifi_info() -> Option<u8> {
+    let ret: u64;
+    unsafe {
+        core::arch::asm!("syscall", inout("rax") 515u64 => ret, in("rdi") 0u64, in("rsi") 0u64, out("rcx") _, out("r11") _);
+    }
+    if (ret & 1) != 0 {
+        Some(((ret >> 8) & 0xFF) as u8)
+    } else {
+        None
+    }
+}
+
+pub fn sys_wifi_set_channel(ch: u8) -> bool {
+    let ret: u64;
+    unsafe {
+        core::arch::asm!("syscall", inout("rax") 515u64 => ret, in("rdi") 1u64, in("rsi") ch as u64, out("rcx") _, out("r11") _);
+    }
+    ret == 1
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct RawWifiHwDebug {
+    pub active: u32,
+    pub channel: u32,
+    pub srev: u32,
+    pub cr: u32,
+    pub rxdp: u32,
+    pub rx_filter: u32,
+    pub diag_sw: u32,
+    pub phy_active: u32,
+    pub synth_ctrl: u32,
+    pub rtc_status: u32,
+    pub sta_id0: u32,
+    pub tx_attempts: u32,
+    pub tx_done_ok: u32,
+    pub tx_timeouts: u32,
+    pub rx_frames_ok: u32,
+    pub rx_crc_errs: u32,
+}
+
+pub fn sys_wifi_debug() -> RawWifiHwDebug {
+    let mut out = RawWifiHwDebug::default();
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inout("rax") 515i64 => ret,
+            in("rdi") 2u64,
+            in("rsi") &mut out as *mut _ as u64,
+            out("rcx") _, out("r11") _
+        );
+    }
+    let _ = ret;
+    out
+}
+
 pub fn sys_gpu_move_cursor(x: u32, y: u32) -> bool {
     let ret: u64;
     unsafe {

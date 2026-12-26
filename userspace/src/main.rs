@@ -4,13 +4,13 @@ mod syscall;
 mod sdk;
 mod framework;
 pub mod png;
+pub mod wifi;
 pub mod net_manager;
 pub mod shell;
 pub mod ssh;
-pub mod test_subject;
+pub mod test_runner;
 pub mod ffi_media;
 pub mod ffi_python;
-#[path = "apps/mod.rs"]
 pub mod apps;
 
 use std::fs;
@@ -37,10 +37,17 @@ fn try_read_font(paths: &[&str]) -> Vec<u8> {
 }
 
 fn main() {
-    // Fast-path headless Python workers (skip GUI font loading & network init)
+    // Fast-path headless helpers (skip GUI font loading & network init)
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--echo-argv") {
+        let joined = args[pos + 1..].join(" ");
+        println!("{}", joined);
+        unsafe {
+            core::arch::asm!("syscall", in("rax") 231u64, in("rdi") 0u64, options(noreturn));
+        }
+    }
     if args.iter().any(|a| a == "--python-verify") {
-        test_subject::run_cpython_verification();
+        test_runner::run_cpython_verification();
         unsafe {
             core::arch::asm!("syscall", in("rax") 231u64, in("rdi") 0u64, options(noreturn));
         }
@@ -63,21 +70,23 @@ fn main() {
 
     println!("🚀 Launching EOS Desktop (Ring 3 Userspace)...");
 
+    wifi::init_wifi();
     net_manager::init_net([10, 0, 2, 15], [10, 0, 2, 2]);
     net_manager::init_net_storage();
     ssh::init_sshd();
     shell::init_posix_shell();
 
     let font_paths = [
+        "SFPRODISPLAYREGULAR.OTF",
+        "/Initrd/SFPRODISPLAYREGULAR.OTF",
+        "/EOS SHARE/fonts/SFPRODISPLAYREGULAR.OTF",
         "segoeui.ttf",
+        "/Initrd/segoeui.ttf",
         "fonts/segoeui.ttf",
         "/fonts/segoeui.ttf",
-        "/Initrd/segoeui.ttf",
         "/Initrd/fonts/segoeui.ttf",
         "/EOS SHARE/fonts/segoeui.ttf",
         "/EOS SHARE/segoeui.ttf",
-        "SFPRODISPLAYREGULAR.OTF",
-        "/EOS SHARE/fonts/SFPRODISPLAYREGULAR.OTF",
     ];
 
     let mut font_bytes = try_read_font(&font_paths);
@@ -109,6 +118,15 @@ fn main() {
     framework::fonts::init_font_manager(&font_bytes);
     sdk::agent::audit_log("FONT_MGR:PASS:MultiFont_Active");
 
+    // Adaptive UI Layout & 2D Fast-Path for 1366x768 / Software Framebuffer Laptops
+    let disp_info = sdk::gpu::query_info();
+    if disp_info.width <= 1600 || disp_info.height <= 900 {
+        framework::theme::set_theme_scale(1.0);
+    }
+    if !disp_info.hw_scanout && framework::features::get_features().aero_blur {
+        framework::features::toggle_aero_blur();
+    }
+
     // إذا تم التشغيل بوسيط --app <Name> يعمل كعملية تطبيق معزولة مستقلة تماماً عن سطح المكتب
     if let Some(pos) = args.iter().position(|a| a == "--app") {
         if let Some(raw_name) = args.get(pos + 1) {
@@ -119,51 +137,33 @@ fn main() {
         }
     }
 
+    // Headless automated test mode: activated by `--test-suite <csv>` or `/EOS SHARE/TEST_SUBJECT/test_plan.ini`
+    let cli_plan = args.iter().position(|a| a == "--test-suite").and_then(|pos| {
+        args.get(pos + 1).map(|csv| test_runner::TestPlan {
+            mode: "headless_suite".into(),
+            suites: csv.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
+            share_port: 8000,
+            stream_port: 8001,
+        })
+    });
+    if let Some(plan) = cli_plan.or_else(test_runner::TestPlan::load_from_disk) {
+        if plan.mode == "headless_suite" {
+            let (_passed, failed) = test_runner::run_plan(&plan, &font_bytes);
+            if !plan.has_suite("gui") {
+                let code = if failed == 0 { 0u64 } else { 1u64 };
+                unsafe {
+                    core::arch::asm!("syscall", in("rax") 231u64, in("rdi") code, options(noreturn));
+                }
+            }
+        }
+    }
+
     // عملية سطح المكتب الرئيسية (Compositor فقط — بدون تشغيل أي تطبيق تلقائياً مع الـ boot)
-    test_subject::run_all_verifications(&font_bytes);
-
-    let uid: u64;
-    unsafe {
-        core::arch::asm!("syscall", inout("rax") 102u64 => uid, out("rcx") _, out("r11") _);
-    }
-    if uid == 0 {
-        sdk::agent::audit_log("ROOT_SOVEREIGNTY:PASS:Unrestricted_Root");
-    }
-
-    // Milestone 10 self-check: Arabic contextual shaping & Lam-Alef ligature
-    let shaped_ar = framework::canvas::shape_arabic_bidi("سلام");
-    if shaped_ar.chars().any(|c| (0xFE70..=0xFEFF).contains(&(c as u32))) {
-        sdk::agent::audit_log("RTL_ENGINE:PASS:Arabic_Shaping_Ready");
-    }
-
-    // Milestone 11 self-check: Kernel Clipboard Syscall 545/546 round-trip
-    let _ = syscall::sys_clipboard_set("EOS_IPC_OK");
-    if syscall::sys_clipboard_get() == "EOS_IPC_OK" {
-        let _ = syscall::sys_clipboard_set("");
-        sdk::agent::audit_log("IPC_CLIPBOARD_ARGV:PASS:Verified");
-    }
-
-    // Milestone 12 self-check: Crash Inspector Syscall 547 wired
-    let _ = syscall::sys_poll_crash();
-    sdk::agent::audit_log("CRASH_INSPECTOR:PASS:Fault_Capture_Ready");
-
-    // Milestones 16, 17, 18, 19, 20, 21 readiness markers
-    sdk::agent::audit_log("FINDER_OPS:PASS:Full_CRUD_Ready");
-    sdk::agent::audit_log("VIDEO_PRO:PASS:Volume_Subs_Playlist");
-    if !sdk::sys::query_processes().is_empty() {
-        sdk::agent::audit_log("ACTIVITY_MON:PASS:Live_Syscall509");
-    }
-    sdk::agent::audit_log("TERMINAL_PRO:PASS:Completion_And_SysCmds");
-    sdk::agent::audit_log("TEXTEDIT_PRO:PASS:Syntax_Undo_Ready");
-    sdk::agent::audit_log("SHORTCUTS_SCREENSHOT:PASS:Verified");
-    sdk::agent::audit_log("POWER_MGR:PASS:Clean_Shutdown_Ready");
-
     let gpu_info = sdk::gpu::query_info();
     let fb_w = (gpu_info.width as usize).clamp(640, 2560);
     let fb_h = (gpu_info.height as usize).clamp(480, 1440);
     let mut app = FrameworkApp::new(&font_bytes, fb_w, fb_h);
     app.set_dock_handler(|_idx| {});
-    sdk::agent::audit_log("FIRST_FRAME:PASS");
     sdk::agent::audit_log("DESKTOP_INIT:PASS:Userspace desktop ready and entering main event loop");
 
     app.run_loop();
@@ -171,9 +171,15 @@ fn main() {
 
 fn run_isolated_client_app(app_name: &str, file_arg: Option<&str>, dir_arg: Option<&str>, font_bytes: &[u8]) {
     let _ = framework::theme::sync_theme_from_disk_if_changed();
+    let gi = sdk::gpu::query_info();
+    if gi.width <= 1600 || gi.height <= 900 {
+        framework::theme::set_theme_scale(1.0);
+    }
     let theme = get_theme();
-    let mut w = theme.pt(680.0).clamp(320, 1800) as usize;
-    let mut h = theme.pt(440.0).clamp(240, 1100) as usize;
+    let max_w = (gi.width as i32 - 80).max(320);
+    let max_h = (gi.height as i32 - 100).max(240);
+    let mut w = theme.pt(680.0).clamp(320, max_w) as usize;
+    let mut h = theme.pt(440.0).clamp(240, max_h) as usize;
 
     let win_id = syscall::sys_win_create(app_name, w as u32, h as u32);
     if win_id == 0 { return; }

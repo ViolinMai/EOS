@@ -90,6 +90,28 @@ impl FinderApp {
         self.scrollbar.target = 0.0;
 
         let clean = self.current_dir.trim().trim_matches('/').to_string();
+        if clean == "net" {
+            for m in crate::net_manager::list_net_mounts() {
+                self.items.push(FinderItem { name: m.name, is_dir: true, size: 0, thumb: None });
+            }
+            self.status_msg = "Network Shares (/net)".into();
+            return;
+        } else if let Some(rest) = clean.strip_prefix("net/") {
+            let (share, sub) = rest.split_once('/').unwrap_or((rest, ""));
+            match crate::net_manager::list_net_share_entries(share, sub) {
+                Ok(entries) => {
+                    for (name, is_dir, size) in entries {
+                        self.items.push(FinderItem { name, is_dir, size, thumb: None });
+                    }
+                    self.status_msg = format!("Connected to /net/{}", share);
+                }
+                Err(e) => {
+                    self.status_msg = format!("Net Share Error: {}", e);
+                }
+            }
+            return;
+        }
+
         let candidates = if clean.is_empty() || clean == "." {
             vec![".".to_string(), "/".to_string()]
         } else {
@@ -323,6 +345,7 @@ impl Widget for FinderApp {
 
         let places = [
             ("EOS SHARE", "EOS SHARE", "lib"),
+            ("Network Share", "net/host", "chrome"),
             ("TEST_SUBJECT", "EOS SHARE/TEST_SUBJECT", "tune"),
             ("r", "r", "virtual"),
             ("Home", "home/march", "lib"),
@@ -443,10 +466,32 @@ impl Widget for FinderApp {
     }
 
     fn handle_mouse(&mut self, mx: i32, my: i32, pressed: bool) -> bool {
-        if !self.bounds.contains(mx, my) { return false; }
         let theme = get_theme();
         let pad = theme.pt(10.0);
         let tb_h = theme.pt(38.0);
+        let body_y = self.bounds.y + tb_h + 1;
+        let status_h = theme.pt(24.0);
+        let body_h = (self.bounds.h - tb_h - status_h - 1).max(80);
+        let sb_hit_x = self.bounds.x + self.bounds.w - theme.pt(16.0);
+
+        if !pressed {
+            self.dragging_scrollbar = false;
+            self.scrollbar.hovered = self.bounds.contains(mx, my) && mx >= sb_hit_x && my >= body_y && my <= body_y + body_h;
+            return self.bounds.contains(mx, my);
+        }
+
+        // Captured Scrollbar Drag continues smoothly even outside window bounds
+        if self.dragging_scrollbar || (self.bounds.contains(mx, my) && mx >= sb_hit_x && my >= body_y && my <= body_y + body_h) {
+            self.dragging_scrollbar = true;
+            let ratio = ((my - body_y) as f32 / body_h.max(1) as f32).clamp(0.0, 1.0);
+            let max_s = self.max_scroll_px();
+            self.scroll_y = (ratio * max_s as f32) as i32;
+            self.scrollbar.target = ratio;
+            self.scrollbar.value = ratio;
+            return true;
+        }
+
+        if !self.bounds.contains(mx, my) { return false; }
 
         if let Some(act) = self.ctx_menu.handle_mouse(mx, my, pressed) {
             match act.as_str() {
@@ -455,27 +500,6 @@ impl Widget for FinderApp {
                 "refresh" => self.refresh(),
                 _ => {}
             }
-            return true;
-        }
-        let body_y = self.bounds.y + tb_h + 1;
-        let status_h = theme.pt(24.0);
-        let body_h = (self.bounds.h - tb_h - status_h - 1).max(80);
-        let sb_hit_x = self.bounds.x + self.bounds.w - theme.pt(16.0);
-
-        if !pressed {
-            self.dragging_scrollbar = false;
-            self.scrollbar.hovered = mx >= sb_hit_x && my >= body_y && my <= body_y + body_h;
-            return true;
-        }
-
-        // SmoothScrollBar Direct Click & Drag (Milestone 16)
-        if mx >= sb_hit_x && my >= body_y && my <= body_y + body_h {
-            self.dragging_scrollbar = true;
-            let ratio = ((my - body_y) as f32 / body_h.max(1) as f32).clamp(0.0, 1.0);
-            let max_s = self.max_scroll_px();
-            self.scroll_y = (ratio * max_s as f32) as i32;
-            self.scrollbar.target = ratio;
-            self.scrollbar.value = ratio;
             return true;
         }
 
@@ -518,7 +542,7 @@ impl Widget for FinderApp {
         if mx >= self.bounds.x && mx <= self.bounds.x + side_w && my >= body_y {
             let p_row_h = theme.pt(30.0);
             let idx = ((my - (body_y + theme.pt(8.0))) / (p_row_h + 4)) as usize;
-            let targets = ["EOS SHARE", "EOS SHARE/TEST_SUBJECT", "r", "home/march", "Initrd"];
+            let targets = ["EOS SHARE", "net/host", "EOS SHARE/TEST_SUBJECT", "r", "home/march", "Initrd"];
             if idx < targets.len() {
                 self.navigate_to(targets[idx]);
             }

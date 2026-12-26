@@ -716,6 +716,68 @@ impl ShellSession {
                 let passed = crate::sdk::agent::trigger_kernel_audit();
                 out.lines.push((format!("Kernel self-audit completed: {}/6 checks passed", passed), 0xFF34D399));
             }
+            "wifi" => {
+                let debug = args.iter().any(|a| a == "--debug" || a == "-d");
+                let clean_args: Vec<&str> = args.iter()
+                    .filter(|a| *a != "--debug" && *a != "-d")
+                    .map(|s| s.as_str())
+                    .collect();
+                let sub = clean_args.first().copied().unwrap_or("status");
+                match sub {
+                    "status" => {
+                        for l in crate::wifi::status_lines() { out.lines.push((l, 0xFF38BDF8)); }
+                        if debug {
+                            for l in crate::wifi::hw_debug_lines() { out.lines.push((l, 0xFFFCD34D)); }
+                        }
+                    }
+                    "scan" | "list" => {
+                        out.lines.push(("Scanning 2.4GHz channels 1..13 (Atheros AR9285)...".into(), 0xFFFCD34D));
+                        let (nets, dbg_logs) = crate::wifi::scan_networks_debug(debug);
+                        for l in dbg_logs { out.lines.push((l, 0xFF94A3B8)); }
+                        if nets.is_empty() {
+                            out.lines.push(("No Wi-Fi networks found yet (try 'wifi scan --debug').".into(), 0xFF94A3B8));
+                        } else {
+                            out.lines.push(("CH  SECURITY   BSSID              SSID".into(), 0xFF38BDF8));
+                            for n in nets {
+                                let sec = if n.wpa2 { "WPA2-PSK" } else { "OPEN    " };
+                                out.lines.push((
+                                    format!("{:<3} {}   {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  {}",
+                                        n.channel, sec,
+                                        n.bssid[0], n.bssid[1], n.bssid[2], n.bssid[3], n.bssid[4], n.bssid[5],
+                                        n.ssid),
+                                    0xFF34D399,
+                                ));
+                            }
+                        }
+                    }
+                    "connect" => {
+                        if let Some(&ssid) = clean_args.get(1) {
+                            let pass = clean_args.get(2).copied().unwrap_or("");
+                            match crate::wifi::connect_wifi(ssid, pass) {
+                                Ok(msg) => {
+                                    out.lines.push((msg, 0xFF34D399));
+                                    for l in crate::net_manager::get_ifconfig_lines() {
+                                        out.lines.push((l, 0xFF38BDF8));
+                                    }
+                                }
+                                Err(e) => out.lines.push((format!("wifi connect: {}", e), 0xFFEF4444)),
+                            }
+                            if debug {
+                                for l in crate::wifi::hw_debug_lines() { out.lines.push((l, 0xFFFCD34D)); }
+                            }
+                        } else {
+                            out.lines.push(("usage: wifi connect \"<SSID>\" \"<PASSWORD>\" [--debug]".into(), 0xFFFCD34D));
+                        }
+                    }
+                    "disconnect" => {
+                        crate::wifi::disconnect_wifi();
+                        out.lines.push(("Wi-Fi disconnected.".into(), 0xFF94A3B8));
+                    }
+                    _ => {
+                        out.lines.push(("usage: wifi [status | scan | connect <ssid> <pass> | disconnect] [--debug]".into(), 0xFFFCD34D));
+                    }
+                }
+            }
             "ifconfig" | "ip" => {
                 for l in crate::net_manager::get_ifconfig_lines() { out.lines.push((l, 0xFF38BDF8)); }
             }
@@ -729,12 +791,67 @@ impl ShellSession {
             }
             "ping" => {
                 let target = args.first().map(|s| s.as_str()).unwrap_or("10.0.2.2");
-                if let Some(ip) = crate::net_manager::parse_ipv4(target) {
-                    for l in crate::net_manager::run_ping_sync(ip, 4) {
-                        let c = if l.contains("timeout") { 0xFFF87171 } else { 0xFF34D399 };
-                        out.lines.push((l, c));
+                let ip_res = crate::net_manager::parse_ipv4(target)
+                    .ok_or_else(|| String::new())
+                    .or_else(|_| crate::net_manager::resolve_dns_sync(target));
+                match ip_res {
+                    Ok(ip) => {
+                        for l in crate::net_manager::run_ping_sync(ip, 4) {
+                            let c = if l.contains("timeout") { 0xFFF87171 } else { 0xFF34D399 };
+                            out.lines.push((l, c));
+                        }
                     }
-                } else { out.lines.push((format!("ping: invalid IPv4 '{}'", target), 0xFFEF4444)); }
+                    Err(e) => out.lines.push((format!("ping: cannot resolve '{}': {}", target, e), 0xFFEF4444)),
+                }
+            }
+            "netinfo" => {
+                for l in crate::net_manager::get_ifconfig_lines() {
+                    out.lines.push((l, 0xFF38BDF8));
+                }
+                match crate::net_manager::fetch_net_server_info() {
+                    Ok(json) => out.lines.push((format!("Host Stream Server: {}", json), 0xFF34D399)),
+                    Err(e) => out.lines.push((format!("Host Stream Server: offline ({})", e), 0xFFF87171)),
+                }
+            }
+            "netlist" => {
+                match crate::net_manager::fetch_net_catalog_lines() {
+                    Ok(items) => {
+                        out.lines.push(("ID    STATUS      SIZE(MB)   NAME".into(), 0xFFFCD34D));
+                        for (id, sz, st, name) in items {
+                            out.lines.push((
+                                format!("{:<5} {:<11} {:>8.2}   {}", id, st, sz as f32 / (1024.0 * 1024.0), name),
+                                0xFFE2E8F0,
+                            ));
+                        }
+                    }
+                    Err(e) => out.lines.push((format!("netlist: {}", e), 0xFFEF4444)),
+                }
+            }
+            "nslookup" => {
+                if let Some(host) = args.first() {
+                    match crate::net_manager::resolve_dns_sync(host) {
+                        Ok(ip) => out.lines.push((format!("{} -> {}.{}.{}.{}", host, ip[0], ip[1], ip[2], ip[3]), 0xFF34D399)),
+                        Err(e) => out.lines.push((format!("nslookup: {}", e), 0xFFEF4444)),
+                    }
+                } else {
+                    out.lines.push(("usage: nslookup <hostname>".into(), 0xFFFCD34D));
+                }
+            }
+            "curl" => {
+                if let Some(url) = args.first() {
+                    match crate::net_manager::http_get_url(url) {
+                        Ok(bytes) => {
+                            let txt = String::from_utf8_lossy(&bytes);
+                            for l in txt.lines().take(40) {
+                                out.lines.push((l.to_string(), 0xFFE2E8F0));
+                            }
+                            out.lines.push((format!("--- {} bytes received ---", bytes.len()), 0xFF34D399));
+                        }
+                        Err(e) => out.lines.push((format!("curl: {}", e), 0xFFEF4444)),
+                    }
+                } else {
+                    out.lines.push(("usage: curl http://<host>/path".into(), 0xFFFCD34D));
+                }
             }
             "ssh" => {
                 if let Some(t) = args.first() {
